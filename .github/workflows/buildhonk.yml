@@ -50,19 +50,6 @@ jobs:
             exit 1
           fi
 
-          OPENWRT_VERSION="$(echo "${INPUT_VERSION}" | tr -d '[:space:]')"
-          OPENWRT_VERSION="${OPENWRT_VERSION#v}"
-          if ! [[ "${OPENWRT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Malformed OpenWrt version '${INPUT_VERSION}' - expected a release version such as 25.12.6"
-            exit 1
-          fi
-
-          OPENWRT_MIRRORS=(
-            "https://downloads.openwrt.org"
-            "https://ftp.nluug.nl/os/Linux/distr/openwrt"
-            "https://openwrt.pixeldeck.net"
-          )
-
           OPENWRT_MIRRORS=(
             "https://downloads.openwrt.org"
             "https://ftp.nluug.nl/os/Linux/distr/openwrt"
@@ -74,7 +61,7 @@ jobs:
           for mirror in "${OPENWRT_MIRRORS[@]}"; do
             if ! curl -fsIL --http1.1 --connect-timeout 20 --max-time 60 \
                  "${mirror}/releases/${OPENWRT_VERSION}/" >/dev/null; then
-              echo "::warning::OpenWrt ${OPENWRT_VERSION} is not available at${mirror}"
+              echo "::warning::OpenWrt ${OPENWRT_VERSION} is not available at ${mirror}"
               continue
             fi
             if [ -z "${BASE}" ]; then
@@ -86,11 +73,11 @@ jobs:
           done
 
           if [ -z "${BASE}" ]; then
-            echo "::error::OpenWrt ${OPENWRT_VERSION} is not available at any of:${OPENWRT_MIRRORS[*]}"
+            echo "::error::OpenWrt ${OPENWRT_VERSION} is not available at any of: ${OPENWRT_MIRRORS[*]}"
             exit 1
           fi
 
-          echo "OpenWrt release tree: ${BASE} (fallback:${FALLBACK_BASE:-none})"
+          echo "OpenWrt release tree: ${BASE} (fallback: ${FALLBACK_BASE:-none})"
 
           fetch() {
             local urls=("${BASE}/$1")
@@ -113,9 +100,9 @@ jobs:
             -H 'Accept: application/vnd.github+json' \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
             'https://api.github.com/repos/daeuniverse/honk/releases?per_page=100')"
-          HONK_GIT_TAG="$(jq -er '[.[] \vert{} select(.draft == false)] \vert{} sort_by(.published_at // .created_at) \vert{} last \vert{} .tag_name' <<< "$HONK_RELEASES")"
+          HONK_GIT_TAG="$(jq -er '[.[] | select(.draft == false)] | sort_by(.published_at // .created_at) | last | .tag_name' <<< "$HONK_RELEASES")"
 
-          if [[ "$HONK_GIT_TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)(-(alpha\vert{}beta\vert{}rc)\.?([0-9]+))?$ ]]; then
+          if [[ "$HONK_GIT_TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta|rc)\.?([0-9]+))?$ ]]; then
             HONK_VERSION="${BASH_REMATCH[1]}"
             if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
               HONK_VERSION+="_${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
@@ -125,7 +112,201 @@ jobs:
             exit 1
           fi
 
-          echo "Resolved latest Honk release: ${HONK_GIT_TAG} (APK version${HONK_VERSION})"
+          echo "Resolved latest Honk release: ${HONK_GIT_TAG} (APK version ${HONK_VERSION})"
 
           RELEASE_DATE="$(date -u +%Y%m%d)"
           echo "Release date: ${RELEASE_DATE}"
+
+          : > /tmp/targets.jsonl
+          : > /tmp/arches.jsonl
+          : > /tmp/sdk-urls.md
+
+          {
+            echo "### OpenWrt ${OPENWRT_VERSION}"
+            echo ""
+            echo "Resources: \`${BASE}\`"
+            echo ""
+            echo "Fallback mirror: \`${FALLBACK_BASE:-none}\`"
+            echo ""
+            echo "| OpenWrt arch | target/subtarget | kernel | SDK |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          printf '%s\n' \
+            'x86_64|x86_64|x86/64' \
+            > /tmp/arches.txt
+
+          if ! targets_json="$(fetch .targets.json)"; then
+            echo "::error::.targets.json of OpenWrt ${OPENWRT_VERSION} is not available on any mirror"
+            exit 1
+          fi
+
+          supported="$(cut -d'|' -f1 /tmp/arches.txt | jq -Rsc 'split("\n") | map(select(. != ""))')"
+          mapfile -t targets < <(jq -r --argjson supported "${supported}" \
+            'to_entries[] | select(.value | IN($supported[])) | .key + "|" + .value' \
+            <<< "${targets_json}" | sort)
+
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "::error::OpenWrt ${OPENWRT_VERSION} has no target of the architectures${supported}"
+            exit 1
+          fi
+
+          for entry in "${targets[@]}"; do
+            IFS='|' read -r path openwrt_arch <<< "${entry}"
+            target="${path%%/*}"
+            subtarget="${path#*/}"
+            kernel_arch="$(awk -F'|' -v arch="${openwrt_arch}" '$1 == arch { print $2 }' /tmp/arches.txt)"
+            url="${BASE}/targets/${target}/${subtarget}"
+
+            if ! profiles="$(fetch "targets/${target}/${subtarget}/profiles.json")"; then
+              echo "::error::profiles.json of ${target}/${subtarget} is not available on any mirror"
+              exit 1
+            fi
+            got_arch="$(echo "${profiles}" | jq -r '.arch_packages')"
+            kernel_version="$(echo "${profiles}" | jq -r '.linux_kernel.version // empty')"
+            if [ "${got_arch}" != "${openwrt_arch}" ]; then
+              echo "::error::${target}/${subtarget} reports arch_packages=${got_arch}, expected${openwrt_arch}"
+              exit 1
+            fi
+            if [ -z "${kernel_version}" ]; then
+              echo "::error::${target}/${subtarget} does not report a kernel version in profiles.json"
+              exit 1
+            fi
+
+            if ! index="$(fetch "targets/${target}/${subtarget}/")"; then
+              echo "::error::The file list of ${target}/${subtarget} is not available on any mirror"
+              exit 1
+            fi
+            sdk_name="$(echo "${index}" | grep -oE 'openwrt-sdk-[^"<>]*\.tar\.(zst|xz)' | head -n1)"
+            if [ -z "${sdk_name}" ]; then
+              echo "::error::OpenWrt ${OPENWRT_VERSION} publishes no SDK for ${target}/${subtarget}"
+              exit 1
+            fi
+
+            sdk_url="${url}/${sdk_name}"
+            sdk_fallback_url=""
+            if [ -n "${FALLBACK_BASE}" ]; then
+              sdk_fallback_url="${FALLBACK_BASE}/targets/${target}/${subtarget}/${sdk_name}"
+            fi
+
+            echo "SDK for ${target}/${subtarget}:${sdk_url}"
+            if [ -n "${sdk_fallback_url}" ]; then
+              echo "SDK fallback for ${target}/${subtarget}:${sdk_fallback_url}"
+            fi
+            {
+              echo "- \`${openwrt_arch}\` (${target}/${subtarget}): \`${sdk_url}\`"
+              if [ -n "${sdk_fallback_url}" ]; then
+                echo "  - fallback: \`${sdk_fallback_url}\`"
+              fi
+            } >> /tmp/sdk-urls.md
+
+            jq -nc \
+              --arg openwrt_arch "${openwrt_arch}" \
+              --arg target "${target}" \
+              --arg subtarget "${subtarget}" \
+              --arg kernel_arch "${kernel_arch}" \
+              --arg kernel_version "${kernel_version}" \
+              --arg sdk_url "${sdk_url}" \
+              --arg sdk_fallback_url "${sdk_fallback_url}" \
+              --arg sdk_name "${sdk_name}" \
+              --arg dist_name "${OPENWRT_VERSION}-vmlinux-${target}-${subtarget}-${kernel_version}" \
+              --arg btf_dist_name "${OPENWRT_VERSION}-vmlinux-btf-${target}-${subtarget}-${kernel_version}" \
+              '$ARGS.named' >> /tmp/targets.jsonl
+
+            echo "| ${openwrt_arch} \vert{}${target}/${subtarget} \vert{}${kernel_version} | ${sdk_name} \vert{}" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          while IFS='|' read -r openwrt_arch _ path; do
+            if ! jq -ec --arg arch "${openwrt_arch}" --arg path "${path}" \
+              --arg honk_version "${HONK_VERSION}" \
+              --arg honk_git_tag "${HONK_GIT_TAG}" \
+              --arg honk_dist_name "${OPENWRT_VERSION}-honk-${HONK_VERSION}-${openwrt_arch}" \
+              'select(.openwrt_arch == $arch and .target + "/" + .subtarget == $path) \vert{} {openwrt_arch, target, subtarget, kernel_arch, sdk_url, sdk_fallback_url, sdk_name} + ($ARGS.named | del(.arch, .path))' \
+              /tmp/targets.jsonl >> /tmp/arches.jsonl; then
+              echo "::error::${openwrt_arch}: ${path} is not one of its targets in OpenWrt${OPENWRT_VERSION}"
+              exit 1
+            fi
+          done < /tmp/arches.txt
+
+          echo "Resolved $(wc -l < /tmp/targets.jsonl) targets and$(wc -l < /tmp/arches.jsonl) architectures"
+
+          {
+            echo ""
+            echo "Packages: vmlinux-btf \`<kernel version>\` (one per target) and honk \`${HONK_VERSION}\` (tag \`${HONK_GIT_TAG}\`, full feature set with the embedded doona UI), one per architecture, built with the SDK of: $(jq -r '.target + "/" + .subtarget' /tmp/arches.jsonl | paste -sd ' ')."
+            echo ""
+            echo "Release tags: \`openwrt-${OPENWRT_VERSION}-<kernel version>-${RELEASE_DATE}\`"
+            echo ""
+            echo "SDKs downloaded:"
+            echo ""
+            cat /tmp/sdk-urls.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "openwrt_version=${OPENWRT_VERSION}"
+            echo "release_date=${RELEASE_DATE}"
+            echo "targets=$(jq -sc . /tmp/targets.jsonl)"
+            echo "arches=$(jq -sc . /tmp/arches.jsonl)"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 2. Generate one detached BTF blob (and its package) per target
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build vmlinux (${{ matrix.target }}/${{ matrix.subtarget }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
+    env:
+      OPENWRT_VERSION: ${{ needs.prepare.outputs.openwrt_version }}
+      OPENWRT_ARCH: ${{ matrix.openwrt_arch }}
+      OPENWRT_TARGET: ${{ matrix.target }}/${{ matrix.subtarget }}
+      KERNEL_ARCH: ${{ matrix.kernel_arch }}
+      KERNEL_VERSION: ${{ matrix.kernel_version }}
+      SDK_URL: ${{ matrix.sdk_url }}
+      SDK_FALLBACK_URL: ${{ matrix.sdk_fallback_url }}
+      SDK_NAME: ${{ matrix.sdk_name }}
+      DIST_NAME: ${{ matrix.dist_name }}
+      BTF_DIST_NAME: ${{ matrix.btf_dist_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dwarves xz-utils zstd tar curl ca-certificates file \
+            build-essential bzip2 perl python3 rsync unzip git
+
+      - name: Check pahole
+        run: |
+          set -euo pipefail
+          PAHOLE_BIN="$(command -v pahole || true)"
+          if [ -z "${PAHOLE_BIN}" ]; then
+            echo "::error::pahole is not installed (dwarves package)"
+            exit 1
+          fi
+          echo "pahole: ${PAHOLE_BIN} ($("${PAHOLE_BIN}" --version))"
+          if "${PAHOLE_BIN}" --help 2>&1 | grep -q -- '--btf_encode_detached'; then
+            echo "Detached BTF encoding is supported"
+          else
+            echo "::warning::this pahole cannot write a detached BTF blob, the -J + objcopy fallback will be used"
+          fi
+
+      - name: Download and extract the OpenWrt SDK
+        run: bash "${GITHUB_WORKSPACE}/scripts/fetch-openwrt-sdk.sh"
+
+      - name: Locate the kernel headers and the toolchain
+        run: |
+          set -euo pipefail
+          echo "SDK directory: ${SDK_DIR}"
+
+          KDIR=""
+          while IFS= read -r candidate; do
+            if [ -f "${candidate}/include/generated/autoconf.h" ]; then
+              KDIR
