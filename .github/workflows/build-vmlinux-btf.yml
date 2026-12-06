@@ -227,7 +227,7 @@ jobs:
               --arg honk_version "${HONK_VERSION}" \
               --arg honk_git_tag "${HONK_GIT_TAG}" \
               --arg honk_dist_name "${OPENWRT_VERSION}-honk-${HONK_VERSION}-${openwrt_arch}" \
-              'select(.openwrt_arch == $arch and .target + "/" + .subtarget == $path) \vert{} {openwrt_arch, target, subtarget, kernel_arch, sdk_url, sdk_fallback_url, sdk_name} + ($ARGS.named | del(.arch, .path))' \
+              'select(.openwrt_arch == $arch and .target + "/" + .subtarget == $path) | {openwrt_arch, target, subtarget, kernel_arch, sdk_url, sdk_fallback_url, sdk_name} + ($ARGS.named | del(.arch, .path))' \
               /tmp/targets.jsonl >> /tmp/arches.jsonl; then
               echo "::error::${openwrt_arch}: ${path} is not one of its targets in OpenWrt${OPENWRT_VERSION}"
               exit 1
