@@ -1,4 +1,4 @@
-name: Build vmlinux (BTF)
+name: Build honk
 
 on:
   workflow_dispatch:
