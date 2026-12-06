@@ -50,10 +50,18 @@ jobs:
             exit 1
           fi
 
-          if [ "$(printf '\%s\n' 25.12 "${OPENWRT_VERSION%.*}" | sort -V | head -n 1)" != 25.12 ]; then
-            echo "::error::OpenWrt ${OPENWRT_VERSION} is not supported - only apk releases (25.12 and later) are built"
+          OPENWRT_VERSION="$(echo "${INPUT_VERSION}" | tr -d '[:space:]')"
+          OPENWRT_VERSION="${OPENWRT_VERSION#v}"
+          if ! [[ "${OPENWRT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Malformed OpenWrt version '${INPUT_VERSION}' - expected a release version such as 25.12.6"
             exit 1
           fi
+
+          OPENWRT_MIRRORS=(
+            "https://downloads.openwrt.org"
+            "https://ftp.nluug.nl/os/Linux/distr/openwrt"
+            "https://openwrt.pixeldeck.net"
+          )
 
           OPENWRT_MIRRORS=(
             "https://downloads.openwrt.org"
