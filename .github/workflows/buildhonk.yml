@@ -213,7 +213,7 @@ jobs:
               --arg btf_dist_name "${OPENWRT_VERSION}-vmlinux-btf-${target}-${subtarget}-${kernel_version}" \
               '$ARGS.named' >> /tmp/targets.jsonl
 
-            echo "| ${openwrt_arch} \vert{}${target}/${subtarget} \vert{}${kernel_version} | ${sdk_name} \vert{}" >> "$GITHUB_STEP_SUMMARY"
+            echo "| ${openwrt_arch} \ | ${target}/${subtarget} \ | ${kernel_version} | ${sdk_name} \ | " >> "$GITHUB_STEP_SUMMARY"
           done
 
           while IFS='|' read -r openwrt_arch _ path; do
@@ -221,7 +221,7 @@ jobs:
               --arg honk_version "${HONK_VERSION}" \
               --arg honk_git_tag "${HONK_GIT_TAG}" \
               --arg honk_dist_name "${OPENWRT_VERSION}-honk-${HONK_VERSION}-${openwrt_arch}" \
-              'select(.openwrt_arch == $arch and .target + "/" + .subtarget == $path) \vert{} {openwrt_arch, target, subtarget, kernel_arch, sdk_url, sdk_fallback_url, sdk_name} + ($ARGS.named | del(.arch, .path))' \
+              'select(.openwrt_arch == $arch and .target + "/" + .subtarget == $path) | {openwrt_arch, target, subtarget, kernel_arch, sdk_url, sdk_fallback_url, sdk_name} + ($ARGS.named | del(.arch, .path))' \
               /tmp/targets.jsonl >> /tmp/arches.jsonl; then
               echo "::error::${openwrt_arch}: ${path} is not one of its targets in OpenWrt${OPENWRT_VERSION}"
               exit 1
