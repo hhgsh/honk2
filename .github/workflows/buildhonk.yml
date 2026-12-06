@@ -147,7 +147,7 @@ jobs:
             <<< "${targets_json}" | sort)
 
           if [ "${#targets[@]}" -eq 0 ]; then
-            echo "::error::OpenWrt ${OPENWRT_VERSION} has no target of the architectures${supported}"
+            echo "::error::OpenWrt ${OPENWRT_VERSION} has no target of the architectures ${supported}"
             exit 1
           fi
 
@@ -165,7 +165,7 @@ jobs:
             got_arch="$(echo "${profiles}" | jq -r '.arch_packages')"
             kernel_version="$(echo "${profiles}" | jq -r '.linux_kernel.version // empty')"
             if [ "${got_arch}" != "${openwrt_arch}" ]; then
-              echo "::error::${target}/${subtarget} reports arch_packages=${got_arch}, expected${openwrt_arch}"
+              echo "::error::${target}/${subtarget} reports arch_packages=${got_arch}, expected ${openwrt_arch}"
               exit 1
             fi
             if [ -z "${kernel_version}" ]; then
@@ -189,9 +189,9 @@ jobs:
               sdk_fallback_url="${FALLBACK_BASE}/targets/${target}/${subtarget}/${sdk_name}"
             fi
 
-            echo "SDK for ${target}/${subtarget}:${sdk_url}"
+            echo "SDK for ${target}/${subtarget}: ${sdk_url}"
             if [ -n "${sdk_fallback_url}" ]; then
-              echo "SDK fallback for ${target}/${subtarget}:${sdk_fallback_url}"
+              echo "SDK fallback for ${target}/${subtarget}: ${sdk_fallback_url}"
             fi
             {
               echo "- \`${openwrt_arch}\` (${target}/${subtarget}): \`${sdk_url}\`"
@@ -213,7 +213,7 @@ jobs:
               --arg btf_dist_name "${OPENWRT_VERSION}-vmlinux-btf-${target}-${subtarget}-${kernel_version}" \
               '$ARGS.named' >> /tmp/targets.jsonl
 
-            echo "| ${openwrt_arch} \ | ${target}/${subtarget} \ | ${kernel_version} | ${sdk_name} \ | " >> "$GITHUB_STEP_SUMMARY"
+            echo "| ${openwrt_arch} | ${target}/${subtarget} | ${kernel_version} | ${sdk_name} |" >> "$GITHUB_STEP_SUMMARY"
           done
 
           while IFS='|' read -r openwrt_arch _ path; do
@@ -223,12 +223,12 @@ jobs:
               --arg honk_dist_name "${OPENWRT_VERSION}-honk-${HONK_VERSION}-${openwrt_arch}" \
               'select(.openwrt_arch == $arch and .target + "/" + .subtarget == $path) | {openwrt_arch, target, subtarget, kernel_arch, sdk_url, sdk_fallback_url, sdk_name} + ($ARGS.named | del(.arch, .path))' \
               /tmp/targets.jsonl >> /tmp/arches.jsonl; then
-              echo "::error::${openwrt_arch}: ${path} is not one of its targets in OpenWrt${OPENWRT_VERSION}"
+              echo "::error::${openwrt_arch}: ${path} is not one of its targets in OpenWrt ${OPENWRT_VERSION}"
               exit 1
             fi
           done < /tmp/arches.txt
 
-          echo "Resolved $(wc -l < /tmp/targets.jsonl) targets and$(wc -l < /tmp/arches.jsonl) architectures"
+          echo "Resolved $(wc -l < /tmp/targets.jsonl) targets and $(wc -l < /tmp/arches.jsonl) architectures"
 
           {
             echo ""
@@ -309,4 +309,462 @@ jobs:
           KDIR=""
           while IFS= read -r candidate; do
             if [ -f "${candidate}/include/generated/autoconf.h" ]; then
-              KDIR
+              KDIR="${candidate}"
+              break
+            fi
+          done < <(find "${SDK_DIR}/build_dir" -maxdepth 4 -type d -path '*linux-*/linux-*' | sort)
+
+          if [ -z "${KDIR}" ]; then
+            echo "::error::The SDK does not provide a prepared kernel header tree (expected build_dir/*/linux-*/linux-*/include/generated/autoconf.h)"
+            find "${SDK_DIR}/build_dir" -maxdepth 4 -type d -path '*linux-*' | head -n 20 || true
+            exit 1
+          fi
+
+          for required in \
+            include/linux/kconfig.h \
+            include/generated/autoconf.h
+          do
+            if [ ! -f "${KDIR}/${required}" ]; then
+              echo "::error::The SDK kernel tree is missing ${required}"
+              exit 1
+            fi
+          done
+
+          KERNEL_RELEASE=""
+          if [ -f "${KDIR}/include/config/kernel.release" ]; then
+            KERNEL_RELEASE="$(cat "${KDIR}/include/config/kernel.release")"
+          elif [ -f "${KDIR}/include/generated/utsrelease.h" ]; then
+            KERNEL_RELEASE="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' "${KDIR}/include/generated/utsrelease.h")"
+          fi
+          if [ -z "${KERNEL_RELEASE}" ]; then
+            KERNEL_RELEASE="${KERNEL_VERSION}"
+            echo "::warning::The SDK kernel tree has neither include/config/kernel.release nor UTS_RELEASE, using ${KERNEL_RELEASE} for the vmlinux-<release> symlink"
+          fi
+          echo "Kernel release: ${KERNEL_RELEASE}"
+
+          sdk_kernel_version="${KDIR##*/linux-}"
+          echo "Kernel tree: ${KDIR}"
+          echo "Kernel version in the SDK: ${sdk_kernel_version} (profiles.json reported ${KERNEL_VERSION})"
+          if [ "${sdk_kernel_version}" != "${KERNEL_VERSION}" ]; then
+            echo "::warning::OpenWrt reports ${KERNEL_VERSION} but the SDK ships ${sdk_kernel_version}"
+          fi
+
+          cross_gcc="$(find "${SDK_DIR}"/staging_dir/toolchain-*/bin -maxdepth 1 -name '*-openwrt-linux-musl-gcc' | head -n1)"
+          if [ -z "${cross_gcc}" ]; then
+            echo "::error::The SDK does not provide a cross toolchain"
+            exit 1
+          fi
+          toolchain_bin="$(dirname "${cross_gcc}")"
+          cross_prefix="${toolchain_bin}/$(basename "${cross_gcc}" | sed 's/gcc$//')"
+          echo "OpenWrt toolchain: ${cross_prefix}"
+
+          staging_dir="$(find "${SDK_DIR}/staging_dir" -mindepth 1 -maxdepth 1 -type d -name 'target-*' | head -n1)"
+          if [ -z "${staging_dir}" ]; then
+            echo "::error::The SDK does not provide a staging_dir/target-* directory"
+            exit 1
+          fi
+          echo "STAGING_DIR: ${staging_dir}"
+
+          {
+            echo "SDK_DIR=${SDK_DIR}"
+            echo "KDIR=${KDIR}"
+            echo "KERNEL_RELEASE=${KERNEL_RELEASE}"
+            echo "CROSS_COMPILE=${cross_prefix}"
+            echo "STAGING_DIR=${staging_dir}"
+            echo "STAGING_DIR_HOST=${SDK_DIR}/staging_dir/host"
+          } >> "$GITHUB_ENV"
+          echo "${toolchain_bin}" >> "$GITHUB_PATH"
+
+      - name: Set up package signing
+        env:
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+        run: bash "${GITHUB_WORKSPACE}/scripts/setup-signing-key.sh"
+
+      - name: Verify the OpenWrt toolchain
+        run: |
+          set -euo pipefail
+          echo "CROSS_COMPILE=${CROSS_COMPILE}"
+          echo "STAGING_DIR=${STAGING_DIR}"
+          if [ ! -d "${STAGING_DIR}" ]; then
+            echo "::error::STAGING_DIR '${STAGING_DIR}' does not exist"
+            exit 1
+          fi
+          "${CROSS_COMPILE}gcc" --version | head -n1
+          echo "Target triple: $("${CROSS_COMPILE}gcc" -dumpmachine)"
+
+          printf 'int openwrt_gcc_smoke_test(void) { return 0; }\n' > "${RUNNER_TEMP}/smoke.c"
+          if ! "${CROSS_COMPILE}gcc" -O2 -c "${RUNNER_TEMP}/smoke.c" -o "${RUNNER_TEMP}/smoke.o" 2> "${RUNNER_TEMP}/smoke.err"; then
+            echo "::error::The OpenWrt cross compiler failed to compile a trivial file"
+            cat "${RUNNER_TEMP}/smoke.err"
+            exit 1
+          fi
+          cat "${RUNNER_TEMP}/smoke.err"
+          if grep -q "STAGING_DIR" "${RUNNER_TEMP}/smoke.err"; then
+            echo "::error::The OpenWrt toolchain still complains about STAGING_DIR"
+            exit 1
+          fi
+          file "${RUNNER_TEMP}/smoke.o"
+          if [ "${KERNEL_ARCH}" = "x86_64" ]; then
+            expected="x86-64"
+          else
+            expected="aarch64"
+          fi
+          if file "${RUNNER_TEMP}/smoke.o" | grep -q "${expected}"; then
+            echo "Smoke test object is ${expected} - the OpenWrt toolchain works"
+          else
+            echo "::error::The smoke test object is not ${expected}"
+            exit 1
+          fi
+
+      - name: Compile the BTF stubs against the SDK kernel headers
+        run: |
+          set -euo pipefail
+          case "${KERNEL_ARCH}" in
+            x86_64) LINUX_KARCH=x86 ;;
+            arm64)  LINUX_KARCH=arm64 ;;
+            *) echo "::error::Unsupported kernel arch ${KERNEL_ARCH}"; exit 1 ;;
+          esac
+
+          arch_flags=()
+          case "${OPENWRT_ARCH}" in
+            aarch64_cortex-a53) arch_flags+=(-mcpu=cortex-a53) ;;
+            aarch64_cortex-a72) arch_flags+=(-mcpu=cortex-a72) ;;
+            aarch64_cortex-a76) arch_flags+=(-mcpu=cortex-a76) ;;
+          esac
+
+          cc="${CROSS_COMPILE}gcc"
+          btf_cflags=(
+            -nostdinc
+            -isystem "$("${cc}" -print-file-name=include)"
+            -D__KERNEL__
+            -include "${KDIR}/include/linux/kconfig.h"
+          )
+          for extra in \
+            "${KDIR}/include/linux/compiler-version.h" \
+            "${KDIR}/include/linux/compiler_types.h"
+          do
+            if [ -f "${extra}" ]; then
+              btf_cflags+=(-include "${extra}")
+            fi
+          done
+          btf_cflags+=(
+            -I"${KDIR}/arch/${LINUX_KARCH}/include"
+            -I"${KDIR}/arch/${LINUX_KARCH}/include/generated"
+            -I"${KDIR}/include"
+            -I"${KDIR}/include/generated"
+            -I"${KDIR}/arch/${LINUX_KARCH}/include/uapi"
+            -I"${KDIR}/arch/${LINUX_KARCH}/include/generated/uapi"
+            -I"${KDIR}/include/uapi"
+            -I"${KDIR}/include/generated/uapi"
+            -I"${KDIR}"
+            ${arch_flags[@]+"${arch_flags[@]}"}
+            -std=gnu11 -funsigned-char -fshort-wchar -fno-common -fno-PIE
+            -O2 -g -gdwarf-4 -fno-eliminate-unused-debug-types
+            -Wno-error -Wno-unused-function -Wno-unused-variable
+          )
+
+          OUT="${RUNNER_TEMP}/btf"
+          rm -rf "${OUT}"
+          mkdir -p "${OUT}"
+
+          echo "Compiling src/shadow_btf_core.c"
+          "${cc}" "${btf_cflags[@]}" -c "${GITHUB_WORKSPACE}/src/shadow_btf_core.c" \
+            -o "${OUT}/shadow_btf_core.o"
+
+          for unit in modules private; do
+            if ! "${cc}" "${btf_cflags[@]}" -c "${GITHUB_WORKSPACE}/src/shadow_btf_${unit}.c" \
+                 -o "${OUT}/shadow_btf_${unit}.o" 2> "${OUT}/shadow_btf_${unit}.err"; then
+              echo "::warning::src/shadow_btf_${unit}.c does not compile for this target, skipping it (upstream tolerates this too)"
+              sed -n '1,20p' "${OUT}/shadow_btf_${unit}.err" || true
+              rm -f "${OUT}/shadow_btf_${unit}.o"
+            fi
+          done
+
+          objs=()
+          for obj in "${OUT}"/shadow_btf_*.o; do
+            if [ -f "${obj}" ]; then
+              objs+=("${obj}")
+            fi
+          done
+          echo "Linking ${#objs[@]} stub object(s)"
+          "${CROSS_COMPILE}ld" -r -o "${OUT}/shadow_btf.o" "${objs[@]}"
+
+          if ! "${CROSS_COMPILE}readelf" -S "${OUT}/shadow_btf.o" | grep -q '\.debug_info'; then
+            echo "::error::The stub object has no .debug_info section, pahole would have nothing to convert"
+            exit 1
+          fi
+          ls -lh "${OUT}/shadow_btf.o"
+
+      - name: Encode the detached BTF and verify it
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/btf"
+          PAHOLE_BIN="$(command -v pahole)"
+
+          if "${PAHOLE_BIN}" --help 2>&1 | grep -q -- '--btf_encode_detached'; then
+            "${PAHOLE_BIN}" --btf_encode_detached="${OUT}/vmlinux" "${OUT}/shadow_btf.o"
+          else
+            "${PAHOLE_BIN}" -J "${OUT}/shadow_btf.o"
+            "${CROSS_COMPILE}objcopy" --dump-section .BTF="${OUT}/vmlinux" "${OUT}/shadow_btf.o"
+          fi
+
+          if [ ! -s "${OUT}/vmlinux" ]; then
+            echo "::error::pahole produced no BTF data"
+            exit 1
+          fi
+
+          python3 -c '
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          if len(data) < 24:
+              sys.exit(f"BTF blob is too short ({len(data)} bytes)")
+          magic, version, flags, hdr_len, type_off, type_len, str_off, str_len = struct.unpack("<HBBIIIII", data[:24])
+          if magic != 0xEB9F:
+              sys.exit(f"not a BTF blob: magic {magic:#x}")
+          if type_len == 0:
+              sys.exit("BTF blob contains no types")
+          print(f"BTF ok: version={version} flags={flags} header_len={hdr_len} type_len={type_len} string_len={str_len} file_size={len(data)}")
+          ' "${OUT}/vmlinux"
+
+          "${PAHOLE_BIN}" -C sk_buff "${OUT}/shadow_btf.o" > /dev/null
+          ls -lh "${OUT}/vmlinux"
+          file "${OUT}/vmlinux" || true
+
+      - name: Build the vmlinux-btf package with the SDK
+        run: |
+          set -euo pipefail
+          cd "${SDK_DIR}"
+          printf 'src-link local %s\n' "${GITHUB_WORKSPACE}" > feeds.conf
+          ./scripts/feeds update local
+          ./scripts/feeds install -p local vmlinux-btf
+          echo "CONFIG_PACKAGE_vmlinux-btf=m" >> .config
+          make defconfig
+
+          VMLINUX_BTF_VERSION="${KERNEL_VERSION}" \
+          VMLINUX_BTF_KERNEL_RELEASE="${KERNEL_RELEASE}" \
+          VMLINUX_BTF_SRC="${RUNNER_TEMP}/btf/vmlinux" \
+            make package/vmlinux-btf/compile V=s
+
+      - name: Sign and verify the package
+        run: bash "${GITHUB_WORKSPACE}/scripts/sign-packages.sh"
+
+      - name: Collect the vmlinux-btf package
+        run: |
+          set -euo pipefail
+          mapfile -t found < <(find "${SDK_DIR}/bin/packages" \
+            -name 'vmlinux-btf-*.apk' | sort)
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one vmlinux-btf .apk, found ${#found[@]}"
+            find "${SDK_DIR}/bin" -type f | sed -n '1,50p' || true
+            exit 1
+          fi
+
+          info="$("${SDK_DIR}/staging_dir/host/bin/apk" --allow-untrusted adbdump "${found[0]}")"
+          if ! grep -Eq '^ +- kernel=[0-9.]+~[0-9a-f]{32}-r[0-9]+$' <<< "${info}"; then
+            echo "::error::vmlinux-btf lacks its kernel dependency"
+            printf '%s\n' "${info}" | sed -n '1,40p'
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "${found[0]}" "dist/${BTF_DIST_NAME}.apk"
+          ( cd dist && sha256sum "${BTF_DIST_NAME}.apk" | tee "${BTF_DIST_NAME}.apk.sha256" )
+
+          {
+            echo "### ${BTF_DIST_NAME}"
+            echo ""
+            echo "- Package: \`$(basename "${found[0]}")\`"
+            echo "- Version: \`${KERNEL_VERSION}\` (kernel version)"
+            echo "- Kernel release: \`${KERNEL_RELEASE}\`"
+            echo "- Target: \`${OPENWRT_TARGET}\` (\`${OPENWRT_ARCH}\`)"
+            echo "- SHA256: \`$(cut -d' ' -f1 "dist/${BTF_DIST_NAME}.apk.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package ${{ matrix.dist_name }}.tar.xz
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/pkg"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          cp "${RUNNER_TEMP}/btf/vmlinux" "${OUT_DIR}/vmlinux"
+          ls -lh "${OUT_DIR}/vmlinux"
+
+          ARCHIVE="${DIST_NAME}.tar.xz"
+          mkdir -p dist
+          tar -C "${OUT_DIR}" -cf - vmlinux \| xz -T0 -6 > "dist/${ARCHIVE}"
+          sha256sum "dist/${ARCHIVE}" \| tee "dist/${ARCHIVE}.sha256"
+
+          echo "===== Archive contents ====="
+          tar -tvJf "dist/${ARCHIVE}"
+          ls -lh "dist/${ARCHIVE}"
+
+          {
+            echo "### ${DIST_NAME}"
+            echo ""
+            echo '```'
+            tar -tvJf "dist/${ARCHIVE}"
+            echo '```'
+            echo ""
+            echo "- OpenWrt version: \`${OPENWRT_VERSION}\`"
+            echo "- Target: \`${OPENWRT_TARGET}\` (\`${OPENWRT_ARCH}\`)"
+            echo "- Kernel version: \`${KERNEL_VERSION}\`"
+            echo "- Kernel headers: \`${KDIR}\`"
+            echo "- pahole: \`$(pahole --version)\`"
+            echo "- SHA256: \`$(cut -d' ' -f1 "dist/${ARCHIVE}.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.dist_name }}
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 3. Userspace package: honk (Rust)
+  # ---------------------------------------------------------------------------
+  honk:
+    name: Build honk (${{ matrix.openwrt_arch }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.arches) }}
+    env:
+      OPENWRT_VERSION: ${{ needs.prepare.outputs.openwrt_version }}
+      OPENWRT_ARCH: ${{ matrix.openwrt_arch }}
+      KERNEL_ARCH: ${{ matrix.kernel_arch }}
+      HONK_VERSION: ${{ matrix.honk_version }}
+      HONK_GIT_TAG: ${{ matrix.honk_git_tag }}
+      SDK_URL: ${{ matrix.sdk_url }}
+      SDK_FALLBACK_URL: ${{ matrix.sdk_fallback_url }}
+      SDK_NAME: ${{ matrix.sdk_name }}
+      DIST_NAME: ${{ matrix.honk_dist_name }}
+    defaults:
+      run:
+        working-directory: honk/src
+    steps:
+      - name: Checkout this repository (feed)
+        uses: actions/checkout@v7
+
+      - name: Checkout honk sources into the package directory
+        uses: actions/checkout@v7
+        with:
+          repository: daeuniverse/honk
+          ref: ${{ matrix.honk_git_tag }}
+          fetch-depth: 0
+          path: honk/src
+
+      - name: Download and extract the OpenWrt SDK
+        run: bash "${GITHUB_WORKSPACE}/scripts/fetch-openwrt-sdk.sh"
+
+      - name: Locate the toolchain
+        run: |
+          set -euo pipefail
+          echo "SDK directory: ${SDK_DIR}"
+
+          cross_gcc="$(find "${SDK_DIR}"/staging_dir/toolchain-*/bin -maxdepth 1 -name '*-openwrt-linux-musl-gcc' | head -n1)"
+          cross_gxx="$(find "${SDK_DIR}"/staging_dir/toolchain-*/bin -maxdepth 1 -name '*-openwrt-linux-musl-g++' | head -n1)"
+          if [ -z "${SDK_DIR}" ] || [ -z "${cross_gcc}" ] \|\| [ -z "${cross_gxx}" ]; then
+            echo "::error::The SDK is missing its toolchain"
+            exit 1
+          fi
+          toolchain_bin="$(dirname "${cross_gcc}")"
+          echo "OpenWrt C compiler:   ${cross_gcc}"
+          echo "OpenWrt C++ compiler: ${cross_gxx}"
+
+          echo "SDK_DIR=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "${toolchain_bin}" >> "$GITHUB_PATH"
+
+      - name: Set up package signing
+        env:
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+        run: bash "${GITHUB_WORKSPACE}/scripts/setup-signing-key.sh"
+
+      - name: Resolve the Rust target
+        id: rust_target
+        run: |
+          set -euo pipefail
+          case "${KERNEL_ARCH}" in
+            x86_64) target=x86_64-unknown-linux-musl ;;
+            arm64)  target=aarch64-unknown-linux-musl ;;
+            *) echo "::error::Unsupported kernel arch ${KERNEL_ARCH}"; exit 1 ;;
+          esac
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "TARGET=${target}" >> "$GITHUB_ENV"
+          echo "Rust target: ${target}"
+
+      - name: Read the pinned Rust toolchains
+        id: toolchain
+        run: |
+          set -euo pipefail
+          echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "ebpf=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' crates/honk-ebpf/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable (with target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.stable }}
+          target: ${{ steps.rust_target.outputs.target }}
+
+      - name: Install Rust nightly (for the eBPF object)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.ebpf }}
+          components: rust-src, llvm-tools
+
+      - name: Install system dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libbpf-dev pkg-config cmake libclang-dev zstd \
+            build-essential bzip2 perl python3 rsync unzip git ca-certificates file
+
+      - name: Install the pinned bpf-linker
+        run: |
+          set -euo pipefail
+          source .github/ci/pins.env
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}${RUNNER_TEMP}/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "${RUNNER_TEMP}/bpf-linker.tar.zst" \| tar -xf - -C "${CARGO_HOME}/bin"
+          bpf-linker --version
+
+      - name: Build the honk apk with the SDK
+        run: |
+          set -euo pipefail
+          cd "${SDK_DIR}"
+          printf 'src-link local %s\n' "${GITHUB_WORKSPACE}" > feeds.conf
+          ./scripts/feeds update local
+          ./scripts/feeds install -p local honk
+          echo "CONFIG_PACKAGE_honk=m" >> .config
+          make defconfig
+
+          HONK_VERSION="${HONK_VERSION}" \
+          HONK_GIT_TAG="${HONK_GIT_TAG}" \
+            make package/honk/compile V=s CONFIG_PACKAGE_vmlinux-btf=
+
+      - name: Sign and verify the package
+        run: bash "${GITHUB_WORKSPACE}/scripts/sign-packages.sh"
+
+      - name: Collect the honk package
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}"
+          mapfile -t found < <(find "${SDK_DIR}/bin/packages" \
+            -name 'honk-*.apk' | sort)
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one honk .apk, found ${#found[@]}"
+            find "${SDK_DIR}/bin" -type f | sed -n '1,50p' || true
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "${found[0]}" "dist/${DIST_NAME}.apk"
+          (
